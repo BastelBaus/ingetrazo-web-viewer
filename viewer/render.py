@@ -205,6 +205,14 @@ class _Task:
     not_before: float
 
 
+def _engine_lost(exc: Exception) -> bool:
+    """A call that failed because the engine did not answer (it stopped or
+    restarted), not because IngeTrazo refused it: ``RemoteApp.call`` says
+    ``engine <url>: ...`` for those."""
+    _tool, _, msg = str(exc).partition(": ")
+    return re.match(r"engine \S+://\S+: ", msg) is not None
+
+
 class RenderQueue:
     """Tasks ``(slug, item)``, each at most once, at its most urgent
     priority. ``pop`` takes the most urgent; among equals, one of the model
@@ -774,8 +782,21 @@ class Renderer:
                 state.update(self._render_glb(target))
             elif kind == "pdf":
                 self._dirty = True
-                self._call("export_pdf", {"path": str(target), "format": "pdf",
-                                          "sheets": list(range(1, len(idx["sheets"]) + 1))})
+                try:
+                    self._call("export_pdf", {"path": str(target), "format": "pdf",
+                                              "sheets": list(range(1, len(idx["sheets"]) + 1))})
+                except RuntimeError as exc:
+                    if not _engine_lost(exc):
+                        raise
+                    # The engine stopped while writing every sheet at once
+                    # (a large model can take it past the host's memory):
+                    # trying again would only stop it again, so the PDF is
+                    # left out until the model changes.
+                    self._open = None
+                    state["note"] = ("The PDF of all sheets was left out: the engine "
+                                     "stopped while writing it. The sheets can be "
+                                     "opened one by one.")
+                    log(f"viewer: {m.name}: pdf: {exc}")
             elif kind == "sheet":
                 state["warnings"] = self._render_sheet(out, int(n), SHEET_DPI, target)
             elif kind == "view":
@@ -796,6 +817,10 @@ class Renderer:
         except Exception as exc:
             state["error"] = str(exc)
             target.unlink(missing_ok=True)
+            # After a failure the engine may not hold the model any more (it
+            # restarts empty after a crash): open it again for the next
+            # item instead of rendering from an empty document.
+            self._open = None
         state["seconds"] = round(time.monotonic() - t0, 1)
         if not state.get("warnings"):
             state.pop("warnings", None)
