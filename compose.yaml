@@ -22,6 +22,9 @@ x-engine: &engine
   restart: unless-stopped
   init: false            # tini is the image's entrypoint already
   shm_size: 256m
+  # The most memory each engine may take (e.g. 4g): a very large export then
+  # stops this engine, not the whole host. 0 = no limit.
+  mem_limit: ${ENGINE_MEM_LIMIT:-0}
   command: ["engine"]
   networks: [engine]
 
@@ -145,6 +148,8 @@ services:
       VIEWER_LOGIN_LIMIT: ${VIEWER_LOGIN_LIMIT:-}
       VIEWER_LOGIN_WINDOW: ${VIEWER_LOGIN_WINDOW:-}
       VIEWER_FRAME_ANCESTORS: ${VIEWER_FRAME_ANCESTORS:-}
+      VIEWER_PDF_PART_SHEETS: ${VIEWER_PDF_PART_SHEETS:-}
+      VIEWER_ENGINE_RESTART_SECONDS: ${VIEWER_ENGINE_RESTART_SECONDS:-}
       INGETRAZO_AI_TIMEOUT: ${INGETRAZO_AI_TIMEOUT:-}
       # The render engine(s); several: one URL per engine service.
       ENGINE_URLS: ${ENGINE_URLS:-http://viewer-engine:8766}
