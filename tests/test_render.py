@@ -31,12 +31,20 @@ class FakeApp:
         self.sheets = ["Plan", "Section"]
         self.views = ["Front", "Back", "Top"]
         self.fail: dict[str, str] = {}      # tool -> error of its next call
+        self.inst: str | None = None         # /healthz "instance"; None: not said
+        self.fail_parts = False              # every PDF of some sheets stops it too
+
+    def instance(self) -> str | None:
+        return self.inst
 
     def call(self, tool: str, args: dict | None = None) -> dict:
         args = args or {}
         self.calls.append((tool, args))
         if tool in self.fail:
             return {"ok": False, "error": self.fail.pop(tool)}
+        if (self.fail_parts and tool == "export_pdf" and args.get("format") == "pdf"
+                and len(args["sheets"]) < len(self.sheets)):
+            return {"ok": False, "error": "engine http://e:8766: Remote end closed connection"}
         if self.delay and tool in ("export_view", "export_pdf"):
             time.sleep(self.delay)
         if tool == "open_document":
@@ -66,7 +74,14 @@ class FakeApp:
                     f.write_bytes(b"\x89PNG sheet")
                     files.append(str(f))
                 return {"ok": True, "result": {"files": files}}
-            path.write_bytes(b"%PDF")
+            if render.PdfWriter is not None:         # a real PDF, a page per sheet
+                w = render.PdfWriter()
+                for _ in args["sheets"]:
+                    w.add_blank_page(100, 100)
+                with open(path, "wb") as f:
+                    w.write(f)
+            else:
+                path.write_bytes(b"%PDF")
             return {"ok": True, "result": {}}
         if tool in ("export_view", "export_file", "screenshot"):
             Path(args["path"]).write_bytes(b"glTF" if tool == "export_file" else b"\x89PNG")
@@ -186,6 +201,70 @@ class RenderTest(Base):
         self.r.request(self.slug, "sheet:1")
         self.drain()
         self.assertEqual(self.app.tools()[0], "open_document")
+
+    def test_a_restarted_engine_gets_the_model_again(self):
+        # The engine says which start of it answers: a new one has nothing
+        # open, also when it restarted between two renders.
+        self.app.inst = "a" * 16
+        self.r.request(self.slug, "view:1")
+        self.drain()
+        self.app.tools()
+        self.r.request(self.slug, "view:2")
+        self.drain()
+        self.assertNotIn("open_document", self.app.tools())      # same start: still open
+        self.app.inst = "b" * 16
+        self.r.request(self.slug, "view:3")
+        self.drain()
+        self.assertEqual(self.app.tools()[0], "open_document")
+
+    @unittest.skipIf(render.PdfWriter is None, "pypdf not installed")
+    def test_pdf_in_parts_when_the_engine_stops(self):
+        self.app.sheets = ["A", "B", "C"]
+        saved = render.PDF_PART_SHEETS
+        render.PDF_PART_SHEETS = 2
+        try:
+            self.r.request(self.slug, "list")
+            self.drain()
+            self.app.fail["export_pdf"] = "engine http://e:8766: Remote end closed connection"
+            self.app.tools()
+            self.r.request(self.slug, "pdf")
+            self.drain()
+        finally:
+            render.PDF_PART_SHEETS = saved
+        calls = self.app.tools()
+        self.assertEqual([c for c in calls if c.startswith("export_pdf")],
+                         ["export_pdf:pdf:[1, 2, 3]", "export_pdf:pdf:[1, 2]",
+                          "export_pdf:pdf:[3]"])
+        self.assertEqual(calls[1], "open_document")         # the engine came back empty
+        idx = self.r.index(self.slug)
+        st = self.r.state(idx, "pdf")
+        self.assertTrue(st.get("file"))
+        self.assertIn("2 parts", st["warnings"][0])
+        from pypdf import PdfReader
+        out = render.CACHE_DIR / self.slug / idx["rev"]
+        self.assertEqual(len(PdfReader(str(out / st["file"])).pages), 3)
+        self.assertEqual(sorted(p.name for p in out.glob(".tmp-*")), [])
+
+    @unittest.skipIf(render.PdfWriter is None, "pypdf not installed")
+    def test_pdf_left_out_when_the_parts_stop_the_engine_too(self):
+        self.app.sheets = ["A", "B", "C"]
+        saved = render.PDF_PART_SHEETS
+        render.PDF_PART_SHEETS = 2
+        try:
+            self.r.request(self.slug, "list")
+            self.drain()
+            self.app.fail["export_pdf"] = "engine http://e:8766: Remote end closed connection"
+            self.app.fail_parts = True
+            self.r.request(self.slug, "pdf")
+            self.drain()
+        finally:
+            render.PDF_PART_SHEETS = saved
+        idx = self.r.index(self.slug)
+        st = self.r.state(idx, "pdf")
+        self.assertIn("left out", st.get("note", ""))
+        self.assertFalse(self.r.due(idx, "pdf"))
+        out = render.CACHE_DIR / self.slug / idx["rev"]
+        self.assertEqual(sorted(p.name for p in out.glob(".tmp-*")), [])
 
     def test_pdf_refused_by_ingetrazo_is_an_error(self):
         self.r.request(self.slug, "list")
