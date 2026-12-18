@@ -30,10 +30,13 @@ class FakeApp:
         self.delay = 0.0
         self.sheets = ["Plan", "Section"]
         self.views = ["Front", "Back", "Top"]
+        self.fail: dict[str, str] = {}      # tool -> error of its next call
 
     def call(self, tool: str, args: dict | None = None) -> dict:
         args = args or {}
         self.calls.append((tool, args))
+        if tool in self.fail:
+            return {"ok": False, "error": self.fail.pop(tool)}
         if self.delay and tool in ("export_view", "export_pdf"):
             time.sleep(self.delay)
         if tool == "open_document":
@@ -151,6 +154,47 @@ class RenderTest(Base):
         self.drain()
         self.assertEqual(self.app.tools(), ["open_document", "export_file"])
         self.assertTrue(self.r.state(self.r.index(self.slug), "glb").get("file"))
+
+    def test_a_failed_render_opens_the_model_again(self):
+        # A crashed engine restarts with an empty document: after a failure
+        # the next item opens the model again instead of trusting it is open.
+        self.r.request(self.slug, "view:1")
+        self.drain()
+        self.app.tools()
+        self.app.fail["export_view"] = "engine http://viewer-engine:8766: Remote end closed connection"
+        self.r.request(self.slug, "view:2")
+        self.drain()
+        self.assertTrue(self.r.state(self.r.index(self.slug), "view:2").get("error"))
+        self.app.tools()
+        self.r.request(self.slug, "view:3")
+        self.drain()
+        self.assertEqual(self.app.tools()[0], "open_document")
+        self.assertTrue(self.r.state(self.r.index(self.slug), "view:3").get("file"))
+
+    def test_pdf_left_out_when_the_engine_stops(self):
+        self.r.request(self.slug, "list")
+        self.drain()
+        self.app.fail["export_pdf"] = "engine http://viewer-engine:8766: Remote end closed connection"
+        self.r.request(self.slug, "pdf")
+        self.drain()
+        idx = self.r.index(self.slug)
+        st = self.r.state(idx, "pdf")
+        self.assertFalse(st.get("error"))
+        self.assertIn("left out", st.get("note", ""))
+        self.assertFalse(self.r.due(idx, "pdf"))      # not tried again and again
+        self.app.tools()
+        self.r.request(self.slug, "sheet:1")
+        self.drain()
+        self.assertEqual(self.app.tools()[0], "open_document")
+
+    def test_pdf_refused_by_ingetrazo_is_an_error(self):
+        self.r.request(self.slug, "list")
+        self.drain()
+        self.app.fail["export_pdf"] = "ValueError: the document has no sheets"
+        self.r.request(self.slug, "pdf")
+        self.drain()
+        st = self.r.state(self.r.index(self.slug), "pdf")
+        self.assertIn("no sheets", st.get("error", ""))
 
     def test_glb_asks_for_the_layers(self):
         self.r.request(self.slug, "glb")
