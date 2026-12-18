@@ -4,7 +4,8 @@ The web side of running [IngeTrazo](https://github.com/ingelibre/ingetrazo) — 
 modeller — **headless on a server**: an MCP gateway for AI agents and a live web viewer, with users, OAuth and
 folder rights. IngeTrazo itself runs in **engines**: containers of the
 [ingetrazo-docker](https://github.com/BastelBaus/ingetrazo-docker) image on an internal network. This image has no
-IngeTrazo, no X server and no OpenGL; it is Python's standard library and three.js.
+IngeTrazo, no X server and no OpenGL; it is Python's standard library, three.js and pypdf (to put a PDF written in
+parts together).
 
 - **MCP gateway over HTTP** (`mcp`): lets AI agents (Claude Code, Claude Desktop, claude.ai, Cursor, VS Code, …) model,
   query, render and save documents. The tools are IngeTrazo's own (`run_python`, `query_model`, `screenshot`,
@@ -139,6 +140,9 @@ All settings are environment variables. See [`.env.example`](.env.example) for t
 | `INGETRAZO_AI_TIMEOUT` | app default (180 s) | How long one call may run before IngeTrazo answers `timed out on the UI thread`; raise it for big models on software rendering. Needs an IngeTrazo with [ingelibre/ingetrazo#1586](https://github.com/ingelibre/ingetrazo/pull/1586) |
 | `HEALTH_MAX_BUSY_SECONDS` | `900` | Engines: `/healthz` turns `blocked` (503) after one call ran this long; keep it above `INGETRAZO_AI_TIMEOUT` |
 | `XVFB_SCREEN` | `2560x1600x24` | Engines: virtual screen of the in-memory X server; smaller = less memory |
+| `ENGINE_MEM_LIMIT` | `0` (none) | Engines: the most memory each engine container may take, e.g. `4g`. A very large export then stops (and restarts) that engine, not the host |
+| `VIEWER_PDF_PART_SHEETS` | `20` | If an engine stops while writing the PDF of all sheets, it is written again in parts of this many sheets and put together (links between parts, such as the sheet index, may not work); if that fails too, the PDF is left out until the model changes. `0` = never in parts |
+| `VIEWER_ENGINE_RESTART_SECONDS` | `240` | How long the viewer waits for an engine that stopped to answer again |
 | `INGETRAZO_IMAGE` | `ghcr.io/bastelbaus/ingetrazo:latest` | Engine image to pull |
 | `WEB_VIEWER_IMAGE` | `ghcr.io/bastelbaus/ingetrazo-web-viewer:latest` | This repo's image to pull (or tag to build) |
 | `WEB_VIEWER_REF` | `dev` | This repo's tag or commit for a local build; shown in the viewer's footer and at `/version` |

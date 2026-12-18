@@ -58,6 +58,11 @@ from mcp_http.remote import RemoteApp
 
 from . import audit
 
+try:                    # puts the PDF of all sheets together from parts
+    from pypdf import PdfWriter
+except ImportError:     # without it: no PDF in parts
+    PdfWriter = None
+
 CACHE_DIR = Path(os.environ.get("INGETRAZO_CACHE", "/cache"))
 POLL = float(os.environ.get("VIEWER_POLL_SECONDS", 3))
 SETTLE = float(os.environ.get("VIEWER_SETTLE_SECONDS", 2))
@@ -69,6 +74,11 @@ PREVIEW_DPI = int(os.environ.get("VIEWER_PREVIEW_DPI", 36))
 PREVIEW_W = int(os.environ.get("VIEWER_PREVIEW_WIDTH", 480))
 PREVIEW_H = int(os.environ.get("VIEWER_PREVIEW_HEIGHT", 300))
 WITH_PDF = os.environ.get("VIEWER_PDF", "1").strip().lower() not in ("0", "false", "no", "off")
+#: The PDF of all sheets in parts of this many sheets when the engine stops
+#: while writing it in one go (0: never in parts).
+PDF_PART_SHEETS = int(os.environ.get("VIEWER_PDF_PART_SHEETS") or 20)
+#: How long to wait for an engine that stopped to answer again.
+ENGINE_RESTART_WAIT = float(os.environ.get("VIEWER_ENGINE_RESTART_SECONDS") or 240)
 #: The 3D model (GLB) for the browser's 3D view: one bigger than this many
 #: MB is not offered (0 = no 3D view at all).
 GLB_MAX_MB = float(os.environ.get("VIEWER_GLB_MAX_MB", 50) or 0)
@@ -194,6 +204,7 @@ class _Worker:
     n: int
     app: object
     open: tuple[str, str] | None = None     # (slug, rev) open in its app
+    instance: str | None = None             # the engine start it was opened in
     dirty: bool = False                     # a render changed the view
     rendering: tuple[str, str] | None = None
 
@@ -203,6 +214,14 @@ class _Task:
     priority: int
     seq: int
     not_before: float
+
+
+def _engine_lost(exc: Exception) -> bool:
+    """A call that failed because the engine did not answer (it stopped or
+    restarted), not because IngeTrazo refused it: ``RemoteApp.call`` says
+    ``engine <url>: ...`` for those."""
+    _tool, _, msg = str(exc).partition(": ")
+    return re.match(r"engine \S+://\S+: ", msg) is not None
 
 
 class RenderQueue:
@@ -614,12 +633,25 @@ class Renderer:
     def _open_model(self, m: Model, rev: str, clean: bool = False) -> None:
         """The model open in the app; ``clean``: as saved, nothing a render
         changed (rendering a saved view switches layers on and off)."""
-        if self._open == (m.slug, rev) and not (clean and self._dirty):
+        instance = self._engine_instance()
+        if (self._open == (m.slug, rev) and not (clean and self._dirty)
+                and (instance is None or instance == self._w.instance)):
             return
         self._open = None
         # The viewer never saves: whatever a render left changed goes.
         self._call("open_document", {"path": str(m.path), "discard_changes": True})
         self._open, self._dirty = (m.slug, rev), False
+        self._w.instance = instance
+
+    def _engine_instance(self) -> str | None:
+        """Which start of its engine the worker talks to (``/healthz``
+        ``instance``): a new one has no document open, whatever ``_open``
+        says. None from an engine that does not say."""
+        get = getattr(self._w.app, "instance", None)
+        try:
+            return get() if callable(get) else None
+        except Exception:                           # noqa: BLE001 — optional
+            return None
 
     def _list(self, m: Model, sig: list) -> None:
         log(f"viewer: listing {m.name}")
@@ -633,9 +665,11 @@ class Renderer:
                "sheets": [], "views": [], "cameras": [], "items": {}, "errors": []}
         try:
             self._open = None
+            instance = self._engine_instance()
             info = self._call("open_document", {"path": str(m.path),
                                                 "discard_changes": True})
             self._open, self._dirty = (m.slug, rev), False
+            self._w.instance = instance
             idx["sheets"] = self._sheet_list(info)
             views = [str(v) for v in info.get("views") or []]
             paths = self._view_folders() if views else {}
@@ -773,9 +807,7 @@ class Renderer:
             if kind == "glb":
                 state.update(self._render_glb(target))
             elif kind == "pdf":
-                self._dirty = True
-                self._call("export_pdf", {"path": str(target), "format": "pdf",
-                                          "sheets": list(range(1, len(idx["sheets"]) + 1))})
+                state.update(self._render_pdf(m, idx, out, target))
             elif kind == "sheet":
                 state["warnings"] = self._render_sheet(out, int(n), SHEET_DPI, target)
             elif kind == "view":
@@ -796,6 +828,10 @@ class Renderer:
         except Exception as exc:
             state["error"] = str(exc)
             target.unlink(missing_ok=True)
+            # After a failure the engine may not hold the model any more (it
+            # restarts empty after a crash): open it again for the next
+            # item instead of rendering from an empty document.
+            self._open = None
         state["seconds"] = round(time.monotonic() - t0, 1)
         if not state.get("warnings"):
             state.pop("warnings", None)
@@ -809,6 +845,62 @@ class Renderer:
             audit.record("error", detail=f"{m.name}: {item}: {state['error']}")
         self._notify("done", slug=m.slug, rev=idx["rev"], item=item,
                      ok=not state.get("error"))
+
+    def _render_pdf(self, m: Model, idx: dict, out: Path, target: Path) -> dict:
+        """The PDF of all sheets, in one go. If the engine stops while
+        writing it (a large model can take it past its memory), once more
+        in parts of ``PDF_PART_SHEETS`` sheets, put together here; if that
+        fails too, or cannot be done, a note: trying again would only stop
+        the engine again, so it waits until the model changes."""
+        n_sheets = len(idx["sheets"])
+        self._dirty = True
+        try:
+            self._call("export_pdf", {"path": str(target), "format": "pdf",
+                                      "sheets": list(range(1, n_sheets + 1))})
+            return {}
+        except RuntimeError as exc:
+            if not _engine_lost(exc):
+                raise
+            self._open = None
+            log(f"viewer: {m.name}: pdf: {exc}")
+        left_out = {"note": "The PDF of all sheets was left out: the engine stopped "
+                            "while writing it. The sheets can be opened one by one."}
+        if PdfWriter is None or not 0 < PDF_PART_SHEETS < n_sheets:
+            return left_out
+        wait = getattr(self._w.app, "wait_ready", None)
+        if callable(wait) and not wait(ENGINE_RESTART_WAIT):
+            return left_out
+        parts: list[Path] = []
+        try:
+            for i, first in enumerate(range(1, n_sheets + 1, PDF_PART_SHEETS)):
+                self._open_model(m, idx["rev"])
+                self._dirty = True
+                part = out / f".tmp-pdf-{i:03d}.pdf"
+                parts.append(part)
+                last = min(first + PDF_PART_SHEETS - 1, n_sheets)
+                try:
+                    self._call("export_pdf", {"path": str(part), "format": "pdf",
+                                              "sheets": list(range(first, last + 1))})
+                except RuntimeError as exc:
+                    if not _engine_lost(exc):
+                        raise
+                    self._open = None
+                    log(f"viewer: {m.name}: pdf, sheets {first}-{last}: {exc}")
+                    return left_out
+            writer = PdfWriter()
+            for part in parts:
+                writer.append(str(part))
+            tmp = target.with_name(f".tmp-{target.name}")
+            with open(tmp, "wb") as f:
+                writer.write(f)
+            tmp.replace(target)
+        finally:
+            for part in parts:
+                part.unlink(missing_ok=True)
+        log(f"viewer: {m.name}: pdf written in {len(parts)} parts")
+        return {"warnings": [f"Written in {len(parts)} parts of up to {PDF_PART_SHEETS} "
+                             "sheets: links from one part to another (the sheet index) "
+                             "may not work."]}
 
     def _render_sheet(self, out: Path, n: int, dpi: int, target: Path) -> list[str]:
         """Sheet ``n`` (1-based) as a PNG; the views on it that did not render."""
