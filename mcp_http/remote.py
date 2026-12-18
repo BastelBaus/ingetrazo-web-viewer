@@ -16,7 +16,9 @@ The engine's API (its side: ingetrazo-docker's mcp_http/engine_server.py):
 ``POST /call``  ``{"tool", "args", "timeout"?}`` → the IngeTrazo bridge's
   reply ``{"ok", "result" | "error"}``.
 ``POST /rpc``  one MCP JSON-RPC message (``ENGINE_MODE=mcp``) → its reply.
-``GET /healthz``  ``{"status": "ok" | "busy" | ...}``.
+``GET /healthz``  ``{"status": "ok" | "busy" | ...}``, with ``build`` (the
+  IngeTrazo inside) and ``instance`` (new at every start) from engines that
+  say them.
 
 ``RemoteApp`` is one engine: ``start``, ``alive``, ``call``, ``handle`` and
 ``probe``.
@@ -152,6 +154,28 @@ class RemoteApp:
         _status, body = self._health(timeout=10.0)
         found = body.get("build")
         return str(found) if found else None
+
+    def instance(self) -> str | None:
+        """Which start of the engine answers (``/healthz`` ``instance``, new
+        at every start): when it changes, the engine started again with no
+        document open. None when the engine does not say (an older one) or
+        does not answer."""
+        status, body = self._health(timeout=10.0)
+        found = body.get("instance") if status else None
+        return str(found) if found else None
+
+    def wait_ready(self, timeout: float) -> bool:
+        """Waits up to ``timeout`` seconds for the engine to answer its
+        health probe again (after a restart); whether it does."""
+        end = time.monotonic() + timeout
+        while True:
+            status, _ = self._health(timeout=5.0)
+            if status == 200:
+                self._alive, self._alive_at = True, time.monotonic()
+                return True
+            if time.monotonic() >= end:
+                return False
+            time.sleep(2.0)
 
     def probe(self, max_busy: float = 0.0) -> tuple[int, dict]:
         """``/healthz`` of the service: the engine's own."""
