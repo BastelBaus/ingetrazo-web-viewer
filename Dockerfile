@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 #
 # The IngeTrazo web viewer and MCP gateway: users, OAuth, folder rights and
-# pages, Python standard library only, no IngeTrazo and no X server. The
+# pages, Python standard library (and pypdf), no IngeTrazo and no X server. The
 # rendering and modelling happen in engines: containers of the
 # ingetrazo-docker image (https://github.com/BastelBaus/ingetrazo-docker),
 # reached over an internal network (ENGINE_URLS, MCP_ENGINE_URL).
@@ -39,6 +39,10 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends tini curl \
  && rm -rf /var/lib/apt/lists/*
 
+# The one package beyond the standard library: puts the PDF of all sheets
+# together when the engine has to write it in parts (pure Python).
+RUN pip install --no-cache-dir --disable-pip-version-check "pypdf==6.17.0"
+
 COPY --chmod=0755 entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY mcp_http/ /opt/ingetrazo-web-viewer/mcp_http/
 COPY viewer/ /opt/ingetrazo-web-viewer/viewer/
@@ -56,8 +60,9 @@ ENV WEB_VIEWER_VERSION=$WEB_VIEWER_REF \
     INGETRAZO_STATE=/state \
     PYTHONPATH=/opt/ingetrazo-web-viewer
 
-# Every module imports (stdlib only).
-RUN python -c "import viewer.server, mcp_http.server, mcp_http.remote, mcp_http.users"
+# Every module imports (the standard library and pypdf).
+RUN python -c "import viewer.server, mcp_http.server, mcp_http.remote, mcp_http.users; \
+from viewer.render import PdfWriter; assert PdfWriter is not None"
 
 USER ingetrazo
 WORKDIR /home/ingetrazo
