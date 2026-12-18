@@ -76,9 +76,9 @@ PREVIEW_H = int(os.environ.get("VIEWER_PREVIEW_HEIGHT", 300))
 WITH_PDF = os.environ.get("VIEWER_PDF", "1").strip().lower() not in ("0", "false", "no", "off")
 #: The PDF of all sheets in parts of this many sheets when the engine stops
 #: while writing it in one go (0: never in parts).
-PDF_PART_SHEETS = int(os.environ.get("VIEWER_PDF_PART_SHEETS", 20) or 0)
+PDF_PART_SHEETS = int(os.environ.get("VIEWER_PDF_PART_SHEETS") or 20)
 #: How long to wait for an engine that stopped to answer again.
-ENGINE_RESTART_WAIT = float(os.environ.get("VIEWER_ENGINE_RESTART_SECONDS", 240))
+ENGINE_RESTART_WAIT = float(os.environ.get("VIEWER_ENGINE_RESTART_SECONDS") or 240)
 #: The 3D model (GLB) for the browser's 3D view: one bigger than this many
 #: MB is not offered (0 = no 3D view at all).
 GLB_MAX_MB = float(os.environ.get("VIEWER_GLB_MAX_MB", 50) or 0)
