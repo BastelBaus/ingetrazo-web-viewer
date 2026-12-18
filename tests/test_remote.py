@@ -28,6 +28,7 @@ TOKEN = "test-token-0123456789abcdef"
 class FakeEngine(BaseHTTPRequestHandler):
     """The engine's API: /healthz, /call (bridge calls), /rpc (MCP)."""
     up = True
+    instance = None             # /healthz "instance", when the engine says one
     calls: list = []
     tools = [{"name": "query_model"}, {"name": "shutdown"}, {"name": "list_documents"}]
 
@@ -44,8 +45,12 @@ class FakeEngine(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/healthz":
-            return self._json(*((200, {"status": "ok"}) if self.up
-                                else (503, {"status": "ingetrazo not running"})))
+            if not self.up:
+                return self._json(503, {"status": "ingetrazo not running"})
+            body = {"status": "ok"}
+            if FakeEngine.instance:
+                body["instance"] = FakeEngine.instance
+            return self._json(200, body)
         return self._json(404, {"error": "not found"})
 
     def do_POST(self):
@@ -126,6 +131,23 @@ class RoundTripTest(unittest.TestCase):
         self.assertIn("not available", reply["error"])
         reply = remote.RemoteApp(self.url, "wrong-token-0123456789").call("list_sheets")
         self.assertIn("unauthorized", reply["error"])
+
+    def test_instance(self):
+        app = remote.RemoteApp(self.url, TOKEN)
+        FakeEngine.instance = None
+        self.assertIsNone(app.instance())                 # an older engine
+        FakeEngine.instance = "0123456789abcdef"
+        try:
+            self.assertEqual(app.instance(), "0123456789abcdef")
+        finally:
+            FakeEngine.instance = None
+        self.assertIsNone(remote.RemoteApp("http://127.0.0.1:9", TOKEN).instance())
+
+    def test_wait_ready(self):
+        app = remote.RemoteApp(self.url, TOKEN)
+        self.assertTrue(app.wait_ready(5))
+        FakeEngine.up = False
+        self.assertFalse(app.wait_ready(0))
 
     def test_engine_down_and_unreachable(self):
         app = remote.RemoteApp(self.url, TOKEN)
